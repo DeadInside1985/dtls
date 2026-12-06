@@ -105,6 +105,15 @@ func (c *TLSEcdheEcdsaWithAes128GcmSha256) Encrypt(pkt *recordlayer.RecordLayer,
 	return cipherSuite.Encrypt(pkt, raw)
 }
 
+// EncryptApplicationData writes application ciphertext into caller-owned workspace.
+func (c *TLSEcdheEcdsaWithAes128GcmSha256) EncryptApplicationData(pkt *recordlayer.RecordLayer, payload, dst []byte) ([]byte, error) {
+	cipherSuite, ok := c.gcm.Load().(*ciphersuite.GCM)
+	if !ok {
+		return nil, fmt.Errorf("%w, unable to encrypt", errCipherSuiteNotInit)
+	}
+	return cipherSuite.EncryptApplicationData(pkt, payload, dst)
+}
+
 // Decrypt decrypts a single TLS RecordLayer.
 func (c *TLSEcdheEcdsaWithAes128GcmSha256) Decrypt(h recordlayer.Header, raw []byte) ([]byte, error) {
 	cipherSuite, ok := c.gcm.Load().(*ciphersuite.GCM)

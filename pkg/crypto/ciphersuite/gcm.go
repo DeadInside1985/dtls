@@ -11,8 +11,7 @@ import (
 )
 
 const (
-	gcmTagLength   = 16
-	gcmNonceLength = 12
+	gcmTagLength = 16
 )
 
 // GCM Provides an API to Encrypt/Decrypt DTLS 1.2 Packets.
@@ -46,7 +45,6 @@ func NewGCM(localKey, localWriteIV, remoteKey, remoteWriteIV []byte) (*GCM, erro
 			localWriteIV,
 			remoteGCM,
 			remoteWriteIV,
-			gcmNonceLength,
 			gcmTagLength,
 		),
 	}, nil
@@ -55,6 +53,16 @@ func NewGCM(localKey, localWriteIV, remoteKey, remoteWriteIV []byte) (*GCM, erro
 // Encrypt encrypts a DTLS RecordLayer message.
 func (g *GCM) Encrypt(pkt *recordlayer.RecordLayer, raw []byte) ([]byte, error) {
 	return g.aead.encrypt(pkt, raw)
+}
+
+// EncryptApplicationData encrypts a record with a separate plaintext payload.
+// dst is optional workspace for the result and must not overlap payload.
+func (g *GCM) EncryptApplicationData(pkt *recordlayer.RecordLayer, payload, dst []byte) ([]byte, error) {
+	header, err := pkt.Header.MarshalTo(dst)
+	if err != nil {
+		return nil, err
+	}
+	return g.aead.encryptParts(pkt, header, payload, dst)
 }
 
 // Decrypt decrypts a DTLS RecordLayer message.

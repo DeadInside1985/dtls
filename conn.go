@@ -706,21 +706,71 @@ func (c *Conn) writePackets(ctx context.Context, pkts []*packet) error {
 	c.writeLock.Lock()
 	defer c.writeLock.Unlock()
 
+	if len(pkts) == 1 {
+		pkt := pkts[0]
+		if app, ok := pkt.record.Content.(*protocol.ApplicationData); ok && pkt.shouldEncrypt && !pkt.shouldWrapCID {
+			return c.writeApplicationRecord(ctx, pkt, len(app.Data))
+		}
+	}
+
 	compactedRawPackets, rAddr, err := c.prepareRawPackets(pkts)
 	if err != nil {
 		return err
 	}
 
 	for _, compactedRawPacket := range compactedRawPackets {
-		if _, err = c.nextConn.WriteToContext(ctx, compactedRawPacket, rAddr); err != nil {
-			if errors.Is(err, context.Canceled) && c.isConnectionClosed() {
-				return ErrConnClosed
-			}
-
-			return netError(err)
+		if err = c.writeDatagram(ctx, compactedRawPacket, rAddr); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+// Only active synchronous writes borrow wire buffers. SCTP retains ownership
+// of its plaintext for retransmission.
+const applicationWireSize = 1536
+
+var applicationWirePool = sync.Pool{New: func() any { return new([applicationWireSize]byte) }}
+
+type applicationDataCipher interface {
+	EncryptApplicationData(pkt *recordlayer.RecordLayer, payload, dst []byte) ([]byte, error)
+}
+
+// Called with writeLock held, including through the final transport write.
+func (c *Conn) writeApplicationRecord(ctx context.Context, pkt *packet, payloadLen int) error {
+	raw, addr, buf, err := c.prepareApplicationRecord(pkt, payloadLen)
+	if buf != nil {
+		defer applicationWirePool.Put(buf)
+	}
+	if err != nil {
+		return err
+	}
+	return c.writeDatagram(ctx, raw, addr)
+}
+
+func (c *Conn) prepareApplicationRecord(pkt *packet, payloadLen int) ([]byte, net.Addr, *[applicationWireSize]byte, error) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	var buf *[applicationWireSize]byte
+	var dst []byte
+	if _, ok := c.state.cipherSuite.(applicationDataCipher); ok &&
+		payloadLen <= applicationWireSize-recordlayer.FixedHeaderSize-8-16 {
+		buf = applicationWirePool.Get().(*[applicationWireSize]byte)
+		dst = buf[:]
+	}
+	raw, err := c.processPacket(pkt, dst)
+	return raw, c.rAddr, buf, err
+}
+
+func (c *Conn) writeDatagram(ctx context.Context, raw []byte, addr net.Addr) error {
+	if _, err := c.nextConn.WriteToContext(ctx, raw, addr); err != nil {
+		if errors.Is(err, context.Canceled) && c.isConnectionClosed() {
+			return ErrConnClosed
+		}
+		return netError(err)
+	}
 	return nil
 }
 
@@ -755,7 +805,7 @@ func (c *Conn) prepareRawPacket(pkt *packet) ([][]byte, error) {
 		return c.processHandshakePacket(pkt, dtlsHandshake)
 	}
 
-	rawPacket, err := c.processPacket(pkt)
+	rawPacket, err := c.processPacket(pkt, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -866,7 +916,7 @@ func (c *Conn) compactRawPackets(rawPackets [][]byte) [][]byte {
 	return combinedRawPackets
 }
 
-func (c *Conn) processPacket(pkt *packet) ([]byte, error) { //nolint:cyclop
+func (c *Conn) processPacket(pkt *packet, dst []byte) ([]byte, error) { //nolint:cyclop
 	epoch := pkt.record.Header.Epoch
 	for len(c.state.localSequenceNumber) <= int(epoch) {
 		c.state.localSequenceNumber = append(c.state.localSequenceNumber, uint64(0))
@@ -879,6 +929,16 @@ func (c *Conn) processPacket(pkt *packet) ([]byte, error) { //nolint:cyclop
 		return nil, errSequenceNumberOverflow
 	}
 	pkt.record.Header.SequenceNumber = seq
+
+	if pkt.shouldEncrypt && !pkt.shouldWrapCID {
+		if cipher, ok := c.state.cipherSuite.(applicationDataCipher); ok {
+			if app, ok := pkt.record.Content.(*protocol.ApplicationData); ok {
+				pkt.record.Header.ContentType = app.ContentType()
+				pkt.record.Header.ContentLen = uint16(len(app.Data)) //nolint:gosec // G115
+				return cipher.EncryptApplicationData(pkt.record, app.Data, dst)
+			}
+		}
+	}
 
 	var rawPacket []byte
 	if pkt.shouldWrapCID { //nolint:nestif

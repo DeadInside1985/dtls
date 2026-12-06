@@ -51,7 +51,6 @@ func NewCCM(tagLen CCMTagLen, localKey, localWriteIV, remoteKey, remoteWriteIV [
 			localWriteIV,
 			remoteCCM,
 			remoteWriteIV,
-			ccmNonceLength,
 			int(tagLen),
 		),
 	}, nil

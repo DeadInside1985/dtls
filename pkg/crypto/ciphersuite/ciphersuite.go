@@ -39,12 +39,17 @@ type aead struct {
 	remoteAEAD    cipher.AEAD
 	localWriteIV  []byte
 	remoteWriteIV []byte
-	nonceLength   int
 	tagLength     int
-
-	// buffer pool for (fixed-size) nonces.
-	nonceBufferPool sync.Pool
 }
+
+// GCM and CCM use a 12-byte nonce and the same additional-data format.
+// Each call owns its scratch until Seal or Open returns.
+type aeadScratch struct {
+	nonce          [12]byte
+	additionalData [13]byte
+}
+
+var aeadScratchPool = sync.Pool{New: func() any { return new(aeadScratch) }}
 
 // newAEAD creates a generic DTLS AEAD-based Cipher.
 func newAEAD(
@@ -52,7 +57,6 @@ func newAEAD(
 	localWriteIV []byte,
 	remoteAEAD cipher.AEAD,
 	remoteWriteIV []byte,
-	nonceLength int,
 	tagLength int,
 ) *aead {
 	return &aead{
@@ -60,25 +64,21 @@ func newAEAD(
 		localWriteIV:  localWriteIV,
 		remoteAEAD:    remoteAEAD,
 		remoteWriteIV: remoteWriteIV,
-		nonceLength:   nonceLength,
 		tagLength:     tagLength,
-		nonceBufferPool: sync.Pool{
-			New: func() any {
-				b := make([]byte, nonceLength)
-				return &b // nolint:nlreturn
-			},
-		},
 	}
 }
 
 // encrypt encrypts a DTLS RecordLayer message.
 func (a *aead) encrypt(pkt *recordlayer.RecordLayer, raw []byte) ([]byte, error) {
-	payload := raw[pkt.Header.Size():]
-	raw = raw[:pkt.Header.Size()]
+	headerLen := pkt.Header.Size()
+	return a.encryptParts(pkt, raw[:headerLen], raw[headerLen:], nil)
+}
 
-	// Get nonce buffer from pool
-	noncePtr := a.nonceBufferPool.Get().(*[]byte) // nolint:forcetypeassert
-	nonce := *noncePtr
+// encryptParts seals plaintext directly into an independent output buffer.
+func (a *aead) encryptParts(pkt *recordlayer.RecordLayer, header, payload, dst []byte) ([]byte, error) {
+	scratch := aeadScratchPool.Get().(*aeadScratch) // nolint:forcetypeassert
+	defer aeadScratchPool.Put(scratch)
+	nonce := scratch.nonce[:]
 
 	copy(nonce, a.localWriteIV[:4])
 
@@ -90,20 +90,20 @@ func (a *aead) encrypt(pkt *recordlayer.RecordLayer, raw []byte) ([]byte, error)
 	if pkt.Header.ContentType == protocol.ContentTypeConnectionID {
 		additionalData = generateAEADAdditionalDataCID(&pkt.Header, len(payload))
 	} else {
-		additionalData = generateAEADAdditionalData(&pkt.Header, len(payload))
+		additionalData = putAEADAdditionalData(&scratch.additionalData, &pkt.Header, len(payload))
 	}
-	finalSize := len(raw) + 8 + len(payload) + a.tagLength
-	r := make([]byte, finalSize)
-	copy(r, raw)
-	copy(r[len(raw):], nonce[4:])
+	finalSize := len(header) + 8 + len(payload) + a.tagLength
+	if cap(dst) < finalSize {
+		dst = make([]byte, finalSize)
+	}
+	r := dst[:finalSize]
+	copy(r, header)
+	copy(r[len(header):], nonce[4:])
 
-	a.localAEAD.Seal(r[len(raw)+8:len(raw)+8], nonce, payload, additionalData)
+	a.localAEAD.Seal(r[len(header)+8:len(header)+8], nonce, payload, additionalData)
 
 	// Update recordLayer size to include explicit nonce
 	binary.BigEndian.PutUint16(r[pkt.Header.Size()-2:], uint16(len(r)-pkt.Header.Size())) //nolint:gosec //G115
-
-	// Return nonce buffer to pool
-	a.nonceBufferPool.Put(noncePtr)
 
 	return r, nil
 }
@@ -121,9 +121,9 @@ func (a *aead) decrypt(header recordlayer.Header, in []byte) ([]byte, error) {
 		return nil, errNotEnoughRoomForNonce
 	}
 
-	// Get nonce buffer from pool
-	noncePtr := a.nonceBufferPool.Get().(*[]byte) // nolint:forcetypeassert
-	nonce := *noncePtr
+	scratch := aeadScratchPool.Get().(*aeadScratch) // nolint:forcetypeassert
+	defer aeadScratchPool.Put(scratch)
+	nonce := scratch.nonce[:]
 
 	copy(nonce[:4], a.remoteWriteIV[:4])
 	copy(nonce[4:], in[header.Size():header.Size()+8])
@@ -133,25 +133,22 @@ func (a *aead) decrypt(header recordlayer.Header, in []byte) ([]byte, error) {
 	if header.ContentType == protocol.ContentTypeConnectionID {
 		additionalData = generateAEADAdditionalDataCID(&header, len(out)-a.tagLength)
 	} else {
-		additionalData = generateAEADAdditionalData(&header, len(out)-a.tagLength)
+		additionalData = putAEADAdditionalData(&scratch.additionalData, &header, len(out)-a.tagLength)
 	}
 	out, err = a.remoteAEAD.Open(out[:0], nonce, out, additionalData)
 	if err != nil {
-		// Return nonce buffer to pool
-		a.nonceBufferPool.Put(noncePtr)
-
 		return nil, fmt.Errorf("%w: %v", errDecryptPacket, err) //nolint:errorlint
 	}
-
-	// Return nonce buffer to pool
-	a.nonceBufferPool.Put(noncePtr)
 
 	return append(in[:header.Size()], out...), nil
 }
 
 func generateAEADAdditionalData(h *recordlayer.Header, payloadLen int) []byte {
 	var additionalData [13]byte
+	return putAEADAdditionalData(&additionalData, h, payloadLen)
+}
 
+func putAEADAdditionalData(additionalData *[13]byte, h *recordlayer.Header, payloadLen int) []byte {
 	// SequenceNumber MUST be set first
 	// we only want uint48, clobbering an extra 2 (using uint64, Golang doesn't have uint48)
 	binary.BigEndian.PutUint64(additionalData[:], h.SequenceNumber)

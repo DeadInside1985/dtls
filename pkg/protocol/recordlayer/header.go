@@ -32,13 +32,21 @@ const (
 
 // Marshal encodes a TLS RecordLayer Header to binary.
 func (h *Header) Marshal() ([]byte, error) {
+	return h.MarshalTo(nil)
+}
+
+// MarshalTo writes the header into dst, allocating if its capacity is too small.
+func (h *Header) MarshalTo(dst []byte) ([]byte, error) {
 	if h.SequenceNumber > MaxSequenceNumber {
 		return nil, errSequenceNumberOverflow
 	}
 
 	hs := FixedHeaderSize + len(h.ConnectionID)
 
-	out := make([]byte, hs)
+	if cap(dst) < hs {
+		dst = make([]byte, hs)
+	}
+	out := dst[:hs]
 	out[0] = byte(h.ContentType)
 	out[1] = h.Version.Major
 	out[2] = h.Version.Minor
